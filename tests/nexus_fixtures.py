@@ -165,7 +165,7 @@ def write_pack(root: Path) -> Path:
         [["PO9001", "1", "SNR-1001", "200", "7.60", "9600"]],
     )
     _gz(c / "OSTENDO.CUSTOMERCODES.csv.gz", ["ANALYSISCODE", "CODEDESCRIPTION", "SYSUNIQUEID"], [["", "", ""]])
-    (pack / "zoe" / "Report_060726_1__MachX.csv").write_text(
+    (pack / "zoe" / "Report_sample.csv").write_text(
         "Item Code,Description,ONHANDQTY,PRIMARYSUPPLIER\nSNR-1001,Brass ball valve 15mm,140,Taipei Valve Works\n"
     )
     return pack
