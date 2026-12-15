@@ -186,11 +186,16 @@ TS_RE = "\\d{1,2}/\\d{1,2}/\\d{4} \\d{1,2}:\\d{2}:\\d{2}( [AP]M)?"
 
 def load_typed(conn: duckdb.DuckDBPyConnection, path: Path, table: str = "src") -> list[str]:
     """Read an untyped CSV(.gz) and type its columns. Returns the column names."""
-    conn.execute(
-        "CREATE OR REPLACE TABLE raw AS SELECT * FROM read_csv(?, all_varchar=true, header=true, "
-        "normalize_names=false, sample_size=-1, strict_mode=false, null_padding=true)",
-        [str(path)],
-    )
+    try:
+        conn.execute(
+            "CREATE OR REPLACE TABLE raw AS SELECT * FROM read_csv(?, all_varchar=true, header=true, delim=',', "
+            "quote='\"', escape='\"', normalize_names=false, sample_size=-1)",
+            [str(path)],
+        )
+    except duckdb.Error as exc:
+        # reader errors can quote the offending row: keep only the first line (file, line number, reason)
+        first = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+        raise VaultError(f"could not read {path.name}: {first}") from None
     cols = [r[0] for r in conn.execute("DESCRIBE raw").fetchall()]
     exprs = []
     for c in cols:
