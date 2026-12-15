@@ -1,6 +1,7 @@
 # sealbox MCP server. Run with --network none and mount the vault + keyfile read-only, e.g.
 #   docker run --rm -i --network none -v "$PWD/vault:/vault:ro" \
 #     -v "$HOME/.config/sealbox/master.key:/run/secrets/sealbox.key:ro" sealbox
+# NeXus (docs/nexus.md): use stdio with --network none; the vault mount must be writable (audit log).
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

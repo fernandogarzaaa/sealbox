@@ -50,6 +50,13 @@ docker run --rm -i --network none \
   -v "$PWD/vault:/vault:ro" -v "$HOME/.config/sealbox/master.key:/run/secrets/sealbox.key:ro" sealbox
 ```
 
+## NeXus / Ostendo order assistant
+
+`sealbox ingest-preset ostendo <dir>` turns sealbox into the data firewall for an order assistant: typed stable
+tokens for personal data, business fields in clear, row-level tools (`resolve_customer`, `get_entity`,
+`stock_for`, `price_for`, `tokenize_text`) and a local-only owner API for detokenization. See
+[docs/nexus.md](docs/nexus.md) for the JSON contract.
+
 ## Tools the agent sees
 
 | tool | what it does |

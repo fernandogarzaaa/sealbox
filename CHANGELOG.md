@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- NeXus fit (docs/nexus.md): `sealbox ingest-preset ostendo <dir>` ingests the Ostendo data pack (19 tables +
+  Zoe's CSVs) with typed columns and per-field modes (`tokenize | clear | deny`) in `<vault>/nexus.yaml`.
+- Typed, stable, model-friendly tokens (`[PERSON_NAME_1a2b3c4d]`, `[EMAIL_5e6f7a8b@acme.com.au]`,
+  `[ADDRESS_...]` for street lines with suburb/state/postcode in clear); business fields stay in clear by default.
+  Opt-in `--pass-through` profile (all clear except bank/password-like fields).
+- Row-level MCP tools behind the gate, budgets and audit: `resolve_customer`, `get_entity`, `stock_for`,
+  `price_for`, `tokenize_text` (free-text PII tokenization for inbound e-mails).
+- Local-only owner API for detokenization (`POST 127.0.0.1:8766/v1/detokenize`, owner key file, loopback
+  only, never an MCP tool), `sealbox owner-key init`, `sealbox owner-api`, `serve --owner-port`,
+  `detokenize --json`, and `sealbox.nexus.detokenize()`.
+
+### Changed
+- run_sql loads only the tables a query names; `pii_action: allow` (pass-through profile only).
+
 ## [0.1.0] - 2026-10-13
 
 First tagged release (alpha).

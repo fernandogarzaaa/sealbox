@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import random
@@ -54,7 +55,18 @@ class Engine:
         self.config = session or vault.session_config()
         self.budget = SessionBudget(self.config)
         self.audit = AuditLog(vault.audit_path, keys.derive("audit-mac"))
-        self.tokenizer = Tokenizer(keys.derive("tokenize"))
+        self.tokenizer: Any = Tokenizer(keys.derive("tokenize"))
+        self.keys = keys
+        from .nexus.profile import load_profile
+
+        self.nexus_profile = load_profile(vault.root)
+        self._nexus: Any = None
+        if self.nexus_profile is not None:
+            from .nexus.tokens import TypedTokenizer
+
+            self.tokenizer = SqlTypedTokenizer(
+                self.nexus_profile, TypedTokenizer(keys.derive("nexus-tokenize"), self.nexus_profile.token_hex)
+            )
         self._prepared: dict[str, Prepared] = {}
         self._results: dict[str, StoredResult] = {}
         self.leak_state = SessionLeakState()  # cumulative content-leak accounting for this session
@@ -176,7 +188,7 @@ class Engine:
         if not admit.ok:
             return self._deny("run_sql", args, [Reason("leakage_budget", admit.reason)])
         try:
-            preps = [self._prep(n) for n in self.vault.names()]
+            preps = [self._prep(n) for n in _referenced(sql, self.vault.names())]
         except SealboxError as exc:
             return self._error("run_sql", args, str(exc))
         sql_preps = [p for p in preps if p.policy.allow_sql]
@@ -484,6 +496,74 @@ class Engine:
         ]
         return self._release("run_python", args, gate, body)
 
+    # ------------------------------------------------------------------ NeXus row-level tools
+    @property
+    def has_nexus(self) -> bool:
+        return self.nexus_profile is not None
+
+    def nexus_store(self) -> Any:
+        """The NeXus row-level store (loaded once per process)."""
+        with self._lock:
+            if self._nexus is None:
+                if self.nexus_profile is None:
+                    raise SealboxError("this vault has no NeXus profile (run `sealbox ingest-preset ostendo`)")
+                from .nexus.store import NexusStore
+
+                self._nexus = NexusStore(self.vault, self.keys, self.nexus_profile)
+            return self._nexus
+
+    def _nexus_call(self, tool: str, args: dict[str, Any], fn: Any) -> dict[str, Any]:
+        from .nexus.store import NexusInputError
+
+        admit = self.budget.admit_query()
+        if not admit.ok:
+            return self._deny(tool, args, [Reason("leakage_budget", admit.reason)])
+        try:
+            store = self.nexus_store()
+            body = fn(store)
+        except NexusInputError as exc:
+            return self._error(tool, args, str(exc))
+        except SealboxError as exc:
+            return self._error(tool, args, str(exc))
+        payload, notes, reasons = store.guard(body)
+        store.seen.flush()
+        if reasons:
+            return self._deny(tool, args, reasons)
+        return self._release(tool, args, GateResult(True, payload=payload, notes=notes), payload)
+
+    def resolve_customer(self, hint: str, limit: int = 5) -> dict[str, Any]:
+        args = {"hint": _digest(hint), "limit": limit}
+        return self._nexus_call("resolve_customer", args, lambda st: st.resolve_customer(hint, limit))
+
+    def get_entity(
+        self, dataset: str, key: Any, fields: list[str] | None = None, include_lines: bool = True
+    ) -> dict[str, Any]:
+        args = {
+            "dataset": str(dataset)[:64],
+            "key": _digest(str(key)),
+            "fields": fields,
+            "include_lines": include_lines,
+        }
+        return self._nexus_call("get_entity", args, lambda st: st.get_entity(dataset, key, fields, include_lines))
+
+    def stock_for(self, item_codes: list[str]) -> dict[str, Any]:
+        args = {"itemCodes": [str(c)[:64] for c in (item_codes or [])][:50]}
+        return self._nexus_call("stock_for", args, lambda st: st.stock_for(item_codes))
+
+    def price_for(self, customer_token: str, item_codes: list[str]) -> dict[str, Any]:
+        args = {"customerToken": str(customer_token)[:64], "itemCodes": [str(c)[:64] for c in (item_codes or [])][:50]}
+        return self._nexus_call("price_for", args, lambda st: st.price_for(customer_token, item_codes))
+
+    def tokenize_text(self, text: str) -> dict[str, Any]:
+        args = {"text": _digest(text)}
+        return self._nexus_call("tokenize_text", args, lambda st: st.tokenize_text(text))
+
+    def detokenize_owner(self, obj: Any, caller: str = "python") -> Any:
+        """Owner side only: typed tokens -> raw values. NEVER exposed as an MCP tool."""
+        out = self.nexus_store().detokenize(obj)
+        self.audit.append("detokenize", session=self.session_id, caller=caller, chars=len(json.dumps(obj, default=str)))
+        return out
+
     # ------------------------------------------------------------------ owner-side only
     def token_map(self, dataset: str) -> dict[str, str]:
         """Token -> raw value. NEVER exposed as an MCP tool."""
@@ -492,6 +572,40 @@ class Engine:
     def public_columns(self, dataset: str) -> list[str]:
         p = self._prep(dataset)
         return [c for c in p.columns if p.policy.tag(c) == PUBLIC]
+
+
+def _digest(s: Any) -> dict[str, Any]:
+    """What the audit log records about free-text arguments that may carry raw personal data."""
+    b = str(s).encode()
+    return {"sha256": hashlib.sha256(b).hexdigest()[:16], "chars": len(str(s))}
+
+
+def _referenced(sql: str, names: list[str]) -> list[str]:
+    """Vault tables a query can reference (a superset: every name that appears as a word). Loading only these
+    keeps run_sql usable on vaults with many large tables."""
+    low = sql.lower()
+    hit = [n for n in names if re.search(rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])", low)]
+    return hit or names
+
+
+class SqlTypedTokenizer:
+    """run_sql compute views use the same typed tokens as the NeXus row tools. Customer references become the
+    stable [CUSTOMER_ID_...] token for every customer."""
+
+    def __init__(self, profile: Any, typed: Any) -> None:
+        self.typed = typed
+        self.kinds: dict[str, str] = {}
+        for dp in profile.datasets.values():
+            for col, rule in dp.fields.items():
+                if rule.mode == "tokenize" and rule.kind and rule.kind != "TEXT":
+                    self.kinds.setdefault(col, "CUSTOMER_ID" if rule.kind == "CUSTOMER_NAME" else rule.kind)
+
+    def token(self, column: str, value: object) -> str | None:
+        if value is None:
+            return None
+        kind = self.kinds.get(column, "ID")
+        tok: str | None = self.typed.token(kind, value) or self.typed.token("ID", f"{column}:{value}")
+        return tok
 
 
 def _clamped(o: OutputCol) -> list[tuple[tuple[str, str] | None, tuple[float, float] | None]]:

@@ -13,7 +13,10 @@ import hmac
 import re
 from collections.abc import Iterable
 
-TOKEN_RE = re.compile(r"<([A-Z][A-Z0-9_]{0,23})_([0-9a-f]{8,16})>")
+# legacy <LABEL_hex> tokens, or NeXus typed tokens [KIND_hex] / [EMAIL_hex@domain]
+TOKEN_RE = re.compile(
+    r"<([A-Z][A-Z0-9_]{0,23})_([0-9a-f]{8,16})>|\[([A-Z][A-Z0-9_]{0,31}?)_([0-9a-f]{4,16})(?:@[A-Za-z0-9.-]{1,253})?\]"
+)
 
 _LABELS = (
     (re.compile(r"e_?mail", re.I), "EMAIL"),
