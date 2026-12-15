@@ -92,7 +92,9 @@ class ProtectedIndex:
     """Raw values of tokenize-mode fields, matchable regardless of case, spacing and punctuation."""
 
     def __init__(self) -> None:
-        self.squashed: dict[str, list[tuple[str, str, str]]] = {}  # prefix -> [(squashed, token, kind)]
+        # prefix -> [(squashed, token, kind, (lead, trail))]; lead/trail: the raw value's own punctuation before its first
+        # and after its last letter/digit ("Co." -> ("", ".")), so a text match can cover exactly what detokenize restores.
+        self.squashed: dict[str, list[tuple[str, str, str, tuple[str, str]]]] = {}
         self.digit_map: dict[str, str] = {}  # phone/ABN digits -> token
         self.email_map: dict[str, str] = {}  # lowercased e-mail -> token
         self.exact: dict[str, str] = {}  # squashed value -> token (any length; for pattern-found names)
@@ -129,15 +131,15 @@ class ProtectedIndex:
         sq = squash(s)
         if sq:
             self.exact.setdefault(sq, tok)
-        self._add_squashed(sq, tok, kind, multiword=len(norm(kind, s).split()) >= 2)
+        self._add_squashed(sq, tok, kind, multiword=len(norm(kind, s).split()) >= 2, affix=_affix(s))
 
-    def _add_squashed(self, sq: str, tok: str, kind: str, multiword: bool) -> None:
+    def _add_squashed(self, sq: str, tok: str, kind: str, multiword: bool, affix: tuple[str, str] = ("", "")) -> None:
         if len(sq) < PREFIX or (not multiword and len(sq) < 10):
             return  # too short/common to match safely inside free text (still tokenized as a field)
         self.exact.setdefault(sq, tok)
         bucket = self.squashed.setdefault(sq[:PREFIX], [])
         if all(b[0] != sq for b in bucket):
-            bucket.append((sq, tok, kind))
+            bucket.append((sq, tok, kind, affix))
             self.n_values += 1
 
     def discard_clear(self, clear_values: set[str]) -> None:
@@ -172,7 +174,7 @@ class ProtectedIndex:
             bucket = self.squashed.get(sq[i : i + PREFIX])
             if not bucket:
                 continue
-            for cand, tok, kind in bucket:
+            for cand, tok, kind, (lead, trail) in bucket:
                 if not sq.startswith(cand, i):
                     continue
                 start, end = pos[i], pos[i + len(cand) - 1] + 1
@@ -180,6 +182,13 @@ class ProtectedIndex:
                     continue
                 if end < len(text) and text[end].isalnum():
                     continue
+                # The span covers the raw value's own leading/trailing punctuation when the text has it right there
+                # ("... Co." / "(Wholesale)"): detokenize restores the whole raw value, so leaving it outside the token
+                # would double that character.
+                if lead and text[max(0, start - len(lead)) : start] == lead:
+                    start -= len(lead)
+                if trail and text[end : end + len(trail)] == trail:
+                    end += len(trail)
                 hits.append((start, end, tok, kind))
         hits.sort(key=lambda h: (h[0], -(h[1] - h[0])))
         out: list[tuple[int, int, str, str]] = []
@@ -188,6 +197,14 @@ class ProtectedIndex:
                 continue
             out.append(h)
         return out
+
+
+def _affix(raw: str) -> tuple[str, str]:
+    """A raw value's punctuation before its first and after its last letter/digit ("(Wholesale)" -> ("(", ")"))."""
+    idx = [i for i, ch in enumerate(raw) if ch.isalnum()]
+    if not idx:
+        return ("", "")
+    return (raw[: idx[0]].strip(), raw[idx[-1] + 1 :].strip())
 
 
 def _token_spans(text: str) -> list[tuple[int, int]]:
