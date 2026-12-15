@@ -165,6 +165,8 @@ def test_ingest_preset_types_modes_and_policies(nexus: tuple[Vault, Engine, Path
     assert "nexus.yaml" in os.listdir(vault.root)
     text = (vault.root / "nexus.yaml").read_text() + "".join(p.read_text() for p in (vault.root / "policies").iterdir())
     assert not leaks(text)  # profile + policies hold no data
+    stats = eng.nexus_store().stats()
+    assert stats["token_collisions"] == 0 and stats["personal_customers"] == 2 and stats["tokens"] > 50
     cfg = vault.session_config()
     assert cfg.bytes_budget >= 50_000_000
 

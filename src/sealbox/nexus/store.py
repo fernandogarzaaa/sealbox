@@ -28,7 +28,7 @@ from ..vault import Vault, parquet_to_conn
 from .ostendo import ALIASES
 from .profile import DatasetProfile, NexusProfile
 from .textscan import EMAIL_RE, Found, ProtectedIndex, TextTokenizer
-from .tokens import TYPED_TOKEN_RE, TypedTokenizer, digits, norm, norm_phone, squash
+from .tokens import TYPED_TOKEN_RE, TypedTokenizer, digits, norm, norm_phone
 
 MAX_OUTPUT_BYTES = 64_000
 MAX_TEXT_CHARS = 50_000
@@ -115,12 +115,12 @@ class NexusStore:
         with self._lock:
             return self.conn.execute(sql, params or []).fetchall()
 
-    def _add_reverse(self, tok: str, raw: str) -> None:
+    def _add_reverse(self, tok: str, raw: str, kind: str) -> None:
         prev = self.reverse.get(tok)
         if prev is None:
             self.reverse[tok] = raw
-        elif prev != raw and squash(prev) != squash(raw):
-            self.collisions += 1
+        elif prev != raw and norm(kind, prev) != norm(kind, raw):
+            self.collisions += 1  # two different values share a token: raise token_hex
 
     def _build(self) -> None:
         cds = self.profile.customer_dataset
@@ -138,7 +138,7 @@ class NexusStore:
                 (self.personal if personal else self.business).add(norm("CUSTOMER_NAME", name))
                 cid = self.tok.token("CUSTOMER_ID", name)
                 if cid:
-                    self._add_reverse(cid, name)
+                    self._add_reverse(cid, name, "CUSTOMER_ID")
                     self.customer_by_token[cid] = name
                     if personal:
                         ctok = self.tok.token("CUSTOMER_NAME", name)
@@ -177,7 +177,7 @@ class NexusStore:
                     t = self.tok.token(r.kind, v)
                     if t is None:
                         continue
-                    self._add_reverse(t, v)
+                    self._add_reverse(t, v, r.kind)
                     self.index.add(r.kind, v, t)
         self.index.discard_clear(self.business)
         # links from contact details to the customer they belong to (for tokenize_text entities)

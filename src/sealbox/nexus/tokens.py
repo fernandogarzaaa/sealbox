@@ -64,6 +64,8 @@ def norm(kind: str, value: Any) -> str:
         return digits(s)
     if kind == "EMAIL":
         return s.lower()
+    if kind == "CUSTOMER_ID":
+        return s  # the Ostendo key itself: two customers must never share a reference
     return _WS.sub(" ", s.casefold())
 
 
