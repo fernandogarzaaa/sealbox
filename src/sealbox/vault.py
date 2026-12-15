@@ -277,6 +277,46 @@ class Vault:
             kind, payload, meta = "docs", *self._read_docs(source)
         else:
             kind, payload, meta = "table", *self._read_table(source)
+        self._store(name, kind, payload, meta, overwrite)
+        return name
+
+    def ingest_conn(
+        self,
+        name: str,
+        conn: duckdb.DuckDBPyConnection,
+        table: str,
+        fmt: str = "table",
+        overwrite: bool = False,
+        policy: DatasetPolicy | None = None,
+    ) -> int:
+        """Encrypt an already-loaded DuckDB table as dataset ``name`` (used by ingest presets). Returns rows."""
+        ddir = self._dir(name)
+        if ddir.exists() and not overwrite:
+            raise VaultError(f"dataset {name!r} already exists (use --overwrite)")
+        meta = table_stats(conn, table)
+        meta["format"] = fmt
+        self._store(name, "table", conn_to_parquet(conn, table), meta, overwrite, policy)
+        return int(meta["n_rows"])
+
+    def tune_session(self, settings: dict[str, Any]) -> None:
+        """Merge vault-wide session settings (budgets) into sealbox.yaml."""
+        import yaml
+
+        path = self.root / "sealbox.yaml"
+        data = (yaml.safe_load(path.read_text()) if path.exists() else None) or {}
+        data.setdefault("session", {}).update(settings)
+        path.write_text("# Vault-wide settings (see sealbox docs).\n" + yaml.safe_dump(data, sort_keys=False))
+
+    def _store(
+        self,
+        name: str,
+        kind: str,
+        payload: bytes,
+        meta: dict[str, Any],
+        overwrite: bool,
+        policy: DatasetPolicy | None = None,
+    ) -> None:
+        ddir = self._dir(name)
         dek = crypto.new_data_key()
         aad = name.encode()
         ddir.mkdir(parents=True, exist_ok=True)
@@ -295,13 +335,13 @@ class Vault:
             )
         )
         ppath = self.policy_path(name)
-        if not ppath.exists() or overwrite:
-            pol = default_policy(name, meta.get("columns", []), kind)
+        if not ppath.exists() or overwrite or policy is not None:
+            pol = policy or default_policy(name, meta.get("columns", []), kind)
+            pol.validate()
             ppath.write_text(
                 "# sealbox policy - review the column tags before serving.\n"
                 "# tags: public | tokenize | aggregate_only | deny\n" + pol.to_yaml()
             )
-        return name
 
     def _read_table(self, source: Path) -> tuple[bytes, dict[str, Any]]:
         fmt = TABULAR_EXT[source.suffix.lower()]

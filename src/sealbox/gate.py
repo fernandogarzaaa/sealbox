@@ -110,7 +110,13 @@ class EffectivePolicy:
         return cls(
             max_output_rows=min(p.max_output_rows for p in policies),
             max_output_bytes=min(p.max_output_bytes for p in policies),
-            pii_action="deny" if any(p.pii_action == "deny" for p in policies) else "redact",
+            pii_action=(
+                "deny"
+                if any(p.pii_action == "deny" for p in policies)
+                else "allow"
+                if all(p.pii_action == "allow" for p in policies)
+                else "redact"
+            ),
             injection_action=(
                 "deny"
                 if any(p.injection_action == "deny" for p in policies)
@@ -238,7 +244,8 @@ class EgressGate:
                 pii_kinds[h.kind] = pii_kinds.get(h.kind, 0) + 1
             return redact(s, hits) if hits else s
 
-        payload = _walk_strings(payload, scrub)
+        if pol.pii_action != "allow":
+            payload = _walk_strings(payload, scrub)
         if pii_kinds:
             summary = ", ".join(f"{k}x{v}" for k, v in sorted(pii_kinds.items()))
             if pol.pii_action == "deny":
@@ -269,7 +276,7 @@ class EgressGate:
                     Reason("raw_value", f"output contains {n_raw} raw value(s) from protected (non-public) columns")
                 )
             if not allow_tokens:
-                toks = {t for s in strings for t in TOKEN_RE.findall(s)}
+                toks = {m.group(0) for s in strings for m in TOKEN_RE.finditer(s)}
                 if len(toks) > MAX_TOKENS_PY:
                     reasons.append(
                         Reason(

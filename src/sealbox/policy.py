@@ -84,7 +84,7 @@ class DatasetPolicy:
     default_column: str = AGGREGATE_ONLY
     columns: dict[str, str] = field(default_factory=dict)
     entity_column: str | None = None
-    pii_action: str = "redact"  # redact | deny
+    pii_action: str = "redact"  # redact | deny | allow (allow: NeXus pass-through profile only)
     injection_action: str = "strip"  # strip | deny | flag
     dp: DPConfig = field(default_factory=DPConfig)
     leak: LeakConfig = field(default_factory=LeakConfig)
@@ -98,8 +98,8 @@ class DatasetPolicy:
         for col, tag in {**self.columns, "<default>": self.default_column}.items():
             if tag not in TAGS:
                 raise PolicyError(f"column {col!r}: unknown tag {tag!r} (use one of {', '.join(TAGS)})")
-        if self.pii_action not in ("redact", "deny"):
-            raise PolicyError("pii_action must be redact or deny")
+        if self.pii_action not in ("redact", "deny", "allow"):
+            raise PolicyError("pii_action must be redact, deny or allow")
         if self.injection_action not in ("strip", "deny", "flag"):
             raise PolicyError("injection_action must be strip, deny or flag")
         if self.dp.epsilon_per_query <= 0:

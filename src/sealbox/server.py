@@ -1,6 +1,7 @@
 """MCP server (stdio or streamable HTTP) exposing the sealbox tools.
 
-Deliberately NOT exposed: detokenize, raw reads, policy edits, budget resets.
+Deliberately NOT exposed: detokenize, raw reads, policy edits, budget resets. (detokenize is served only by the
+owner API in sealbox.nexus.owner_api, on its own loopback port, behind an owner key the MCP client never sees.)
 """
 
 from __future__ import annotations
@@ -74,11 +75,69 @@ def build_server(engine: Engine, host: str = "127.0.0.1", port: int = 8765) -> A
         """Leakage budget for this session: epsilon spent, bytes released, queries and errors used."""
         return engine.budget_status()
 
+    if engine.has_nexus:
+        _register_nexus(mcp, engine)
     return mcp
 
 
-def serve(engine: Engine, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
+def _register_nexus(mcp: Any, engine: Engine) -> None:
+    """Row-level order-assistant tools (NeXus). Personal data comes back as typed stable tokens such as
+    [PERSON_NAME_1a2b3c4d] or [EMAIL_5e6f7a8b@acme.com.au]; pass tokens back to these tools as-is.
+    detokenize is deliberately NOT a tool: it lives on the owner's local API only."""
+
+    @mcp.tool()
+    def resolve_customer(hint: str, limit: int = 5) -> dict[str, Any]:
+        """Find the customer an order or e-mail is from. hint: any mix of company name, e-mail/domain, phone,
+        contact name, ABN, postcode, or tokens from tokenize_text. Returns candidates with customerToken,
+        score (0..1), matchedOn and tokenized fields."""
+        return engine.resolve_customer(hint, limit)
+
+    @mcp.tool()
+    def get_entity(
+        dataset: str, key: str, fields: list[str] | None = None, include_lines: bool = True
+    ) -> dict[str, Any]:
+        """One record by key. dataset: customer | contact | supplier | item | stock | warehouse | location |
+        sales_order | invoice | purchase_order | receipt | sell_price | buy_price (or a vault dataset name).
+        key: the record key (item code, order number, customerToken, ...). Orders include their lines."""
+        return engine.get_entity(dataset, key, fields, include_lines)
+
+    @mcp.tool()
+    def stock_for(itemCodes: list[str]) -> dict[str, Any]:
+        """Stock for item codes: on hand / available / free / demand / supply, plus quantity by warehouse.
+        Unknown items come back found=false (unknown, never zero)."""
+        return engine.stock_for(itemCodes)
+
+    @mcp.tool()
+    def price_for(customerToken: str, itemCodes: list[str]) -> dict[str, Any]:
+        """Unit prices for a customer (customerToken from resolve_customer) and item codes: standard price,
+        the customer's price level and discount, quantity breaks."""
+        return engine.price_for(customerToken, itemCodes)
+
+    @mcp.tool()
+    def tokenize_text(text: str) -> dict[str, Any]:
+        """Replace personal data in free text (e.g. an inbound order e-mail) with stable typed tokens: names,
+        e-mail addresses (domain kept), phones, street lines (suburb/state/postcode kept), ABNs. Business
+        details (company, PO, item codes, quantities, prices, dates, notes) stay as written."""
+        return engine.tokenize_text(text)
+
+
+def serve(
+    engine: Engine,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    owner_port: int | None = None,
+    owner_keyfile: Any = None,
+) -> None:
     mcp = build_server(engine, host, port)
+    if owner_port:
+        from pathlib import Path
+
+        from .nexus.owner_api import default_owner_keyfile, start_owner_api
+
+        kf = Path(owner_keyfile) if owner_keyfile else default_owner_keyfile()
+        start_owner_api(engine, "127.0.0.1", owner_port, kf)
+        print(f"sealbox: owner API on http://127.0.0.1:{owner_port}/v1/detokenize (loopback only)", file=sys.stderr)
     if transport == "stdio":
         mcp.run("stdio")
     elif transport in ("http", "streamable-http"):
