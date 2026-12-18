@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -25,7 +26,7 @@ SCHEMA = [
         model VARCHAR, upstream VARCHAR, status INTEGER, outcome VARCHAR, error VARCHAR, latency_ms DOUBLE,
         upstream_ms DOUBLE, scan_ms DOUBLE, prompt_tokens BIGINT, completion_tokens BIGINT, cost_usd DOUBLE,
         masked_values INTEGER, unmasked_values INTEGER, images INTEGER, stream BOOLEAN, dict_version VARCHAR,
-        request_sha256 VARCHAR)""",
+        request_sha256 VARCHAR, second_lock_hits INTEGER)""",
     """CREATE TABLE IF NOT EXISTS messages(
         call_id VARCHAR, direction VARCHAR, idx INTEGER, role VARCHAR, content VARCHAR, tool_name VARCHAR)""",
     """CREATE TABLE IF NOT EXISTS fields(
@@ -95,16 +96,17 @@ class Capture:
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        con = duckdb.connect(self.path)
-        try:
-            for s in SCHEMA:
-                con.execute(s)
-        finally:
-            con.close()
+        # One connection for the life of the gateway: the writer thread and the audit queries each take a cursor
+        # (DuckDB allows one process to open a file read-write; a second process cannot open it while we run).
+        self._con = duckdb.connect(self.path)
+        for s in SCHEMA:
+            self._con.execute(s)
+        self._qlock = threading.Lock()
         self.q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=10_000)
         self.healthy = True
         self.error: str | None = None
         self.written = 0
+        self.pending = 0
         self._spend: dict[str, float] = {}
         self._images: dict[str, int] = {}
         self._lock = threading.Lock()
@@ -113,15 +115,22 @@ class Capture:
         self._t.start()
 
     def _load_spend(self) -> None:
-        con = duckdb.connect(self.path, read_only=False)
-        try:
-            for day, route, usd, imgs in con.execute(
-                "SELECT day, route, coalesce(sum(cost_usd),0), coalesce(sum(images),0) FROM calls GROUP BY day, route"
-            ).fetchall():
-                self._spend[f"{day}|{route}"] = float(usd)
-                self._images[f"{day}|{route}"] = int(imgs)
-        finally:
-            con.close()
+        for day, route, usd, imgs in self._con.execute(
+            "SELECT day, route, coalesce(sum(cost_usd),0), coalesce(sum(images),0) FROM calls GROUP BY day, route"
+        ).fetchall():
+            self._spend[f"{day}|{route}"] = float(usd)
+            self._images[f"{day}|{route}"] = int(imgs)
+
+    def query(self, sql: str, params: list[Any] | None = None) -> list[tuple[Any, ...]]:
+        """Read-only audit query on a separate cursor (never blocks the writer for long)."""
+        if not re.match(r"^\s*SELECT\s", sql, re.I) or ";" in sql:
+            raise ValueError("audit queries are single SELECTs")
+        with self._qlock:
+            cur = self._con.cursor()
+            try:
+                return cur.execute(sql, params or []).fetchall()
+            finally:
+                cur.close()
 
     def spent(self, day: str, route: str | None = None) -> float:
         with self._lock:
@@ -143,6 +152,8 @@ class Capture:
         if not self.healthy:
             return
         try:
+            with self._lock:
+                self.pending += 1
             self.q.put_nowait(rec)
         except queue.Full:
             self.healthy = False
@@ -150,20 +161,17 @@ class Capture:
 
     def flush(self, timeout: float = 10.0) -> None:
         end = time.time() + timeout
-        while not self.q.empty() and time.time() < end:
-            time.sleep(0.02)
-        time.sleep(0.05)
+        while self.pending > 0 and self.healthy and time.time() < end:
+            time.sleep(0.01)
 
     def close(self) -> None:
         self.q.put(None)
         self._t.join(timeout=15)
+        with self._qlock:
+            self._con.close()
 
     def _run(self) -> None:
-        try:
-            con = duckdb.connect(self.path)
-        except Exception as e:  # pragma: no cover - disk/lock problem at start
-            self.healthy, self.error = False, f"capture open failed: {type(e).__name__}"
-            return
+        con = self._con.cursor()
         try:
             while True:
                 rec = self.q.get()
@@ -172,6 +180,8 @@ class Capture:
                 try:
                     self._write(con, rec)
                     self.written += 1
+                    with self._lock:
+                        self.pending -= 1
                 except Exception as e:
                     self.healthy, self.error = False, f"capture write failed: {type(e).__name__}: {e}"[:300]
                     break
@@ -183,7 +193,7 @@ class Capture:
         cid = r["call_id"]
         con.execute("BEGIN")
         con.execute(
-            "INSERT INTO calls VALUES (?,to_timestamp(?)::TIMESTAMP,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO calls VALUES (?,to_timestamp(?)::TIMESTAMP,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 cid,
                 r["ts"],
@@ -208,6 +218,7 @@ class Capture:
                 r.get("stream"),
                 r.get("dict_version"),
                 r.get("request_sha256"),
+                r.get("second_lock_hits"),
             ],
         )
         for direction in ("request", "response"):

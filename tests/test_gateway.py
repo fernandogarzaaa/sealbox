@@ -697,3 +697,42 @@ def test_short_values_matched_as_whole_words(tmp_path: Path) -> None:
     )
     assert raws_in(out, "Bo Luan", "Al Ngai", "3 Elm Rd", "Kv22x") == []
     assert "AB123 Red Lamp" in out and "Gympie" in out and "Boluan" in out
+
+
+def test_second_lock_masks_what_the_first_scan_missed(gw: dict[str, Any]) -> None:
+    g = gw["gw"]
+    real = g.masker.mask_text
+    g.masker.mask_text = lambda s, path="", res=None: s  # simulate a first-scan miss
+    try:
+        st, ans, _ = post(
+            gw["port"],
+            "/v1/chat/completions",
+            {
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {"role": "user", "content": "Ship to Corvina Delacroix-Hale, Larkspur Wholesale Supplies"}
+                ],
+            },
+        )
+    finally:
+        g.masker.mask_text = real
+    assert st == 200
+    sent = flatten(gw["up"].bodies[-1])
+    assert raws_in(sent, "Corvina Delacroix-Hale", "Larkspur Wholesale Supplies") == []
+    assert "Corvina" in ans["choices"][0]["message"]["content"]  # turned back for the caller
+    g.capture.flush()
+    s = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{gw['port']}/audit/summary", timeout=5).read())
+    assert s["rows"][0]["second_lock"] >= 2
+    lk = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{gw['port']}/audit/leak-check", timeout=5).read())
+    assert lk["bodies"] >= 1 and lk["total"] == 0
+
+
+def test_audit_endpoints_counts_only(gw: dict[str, Any]) -> None:
+    assert post(gw["port"], "/v1/chat/completions", chat_body(), {"x-nexus-caller": "app:e2d"})[0] == 200
+    gw["gw"].capture.flush()
+    raw = urllib.request.urlopen(f"http://127.0.0.1:{gw['port']}/audit/summary", timeout=5).read().decode()
+    s = json.loads(raw)
+    assert s["rows"][0]["caller"] == "app:e2d" and s["rows"][0]["masked"] >= 15 and "PERSON_NAME" in s["masked_by_kind"]
+    assert raws_in(raw, *SECRETS) == []
+    lk = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{gw['port']}/audit/leak-check", timeout=5).read())
+    assert lk["total"] == 0 and lk["bodies"] == 1

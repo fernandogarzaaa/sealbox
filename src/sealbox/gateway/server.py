@@ -6,6 +6,8 @@
     POST /ocr/v1/chat/completions    -> {openai}/v1/chat/completions   images allowed (cloud OCR), own daily caps
     POST /jev/v1/systemone           -> {jev}/v1/systemone
     GET  /healthz                    -> counts only, never values or keys
+    GET  /audit/summary?day=         -> calls, cost, masked values by route/caller/outcome (counts only)
+    GET  /audit/leak-check?day=      -> the independent leak checker over that day's stored outbound payloads
 
 Callers send no key: the gateway adds its own (read from files in the private folder; never logged, never echoed).
 ``x-nexus-caller`` names the caller in the record (e.g. ``app:e2d``, ``job:intel-refresh``). A ``stream: true`` chat
@@ -29,10 +31,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..nexus.tokens import TypedTokenizer
+from ..nexus.tokens import TYPED_TOKEN_RE, TypedTokenizer
 from .capture import Capture
 from .dictionary import Dictionary
-from .scanner import Masker, MaskResult, ScanError
+from .leakcheck import LeakChecker
+from .scanner import Hit, Masker, MaskResult, ScanError
 
 ROUTES: dict[str, tuple[str, str, str]] = {
     "/v1/chat/completions": ("openai", "/v1/chat/completions", "text"),
@@ -137,6 +140,7 @@ class Gateway:
         self.tok = TypedTokenizer(load_token_key(cfg.token_key_file), hex_chars=10)
         self._dict_mtime = 0.0
         self.dict_error: str | None = None
+        self.lock2: LeakChecker | None = None
         self.masker = Masker(self._load_dict())
         self.capture = Capture(cfg.capture_db)
         self._stop = threading.Event()
@@ -150,7 +154,10 @@ class Gateway:
         if p is not None and not p.exists():
             raise RuntimeError("dictionary file missing; build it first (sealbox-gateway build-dict)")
         self._dict_mtime = p.stat().st_mtime if p else 0.0
-        return Dictionary.load(p, self.tok, fuzzy=self.cfg.fuzzy)
+        d = Dictionary.load(p, self.tok, fuzzy=self.cfg.fuzzy)
+        # second lock: the independent checker re-reads every outbound string; anything it still finds is masked too
+        self.lock2 = LeakChecker(p) if p is not None else None
+        return d
 
     def _reloader(self) -> None:
         while not self._stop.wait(self.cfg.reload_every_s):
@@ -257,8 +264,19 @@ class Gateway:
         except ScanError as e:
             rec["scan_ms"] = round((time.time() - ts) * 1000, 1)
             return refuse(503, "scan_error", f"The privacy scan failed ({e}); nothing was sent.")
+        try:
+            n2 = self.second_lock(res)
+        except Exception as e:
+            rec["scan_ms"] = round((time.time() - ts) * 1000, 1)
+            return refuse(503, "scan_error", f"The privacy re-check failed ({type(e).__name__}); nothing was sent.")
+        if n2:
+            self.log(f"{rec['call_id'][:12]} second lock masked {n2} value(s) the first scan missed")
         rec.update(
-            scan_ms=round((time.time() - ts) * 1000, 1), masked_values=res.masked, hits=res.hits, images=res.media
+            scan_ms=round((time.time() - ts) * 1000, 1),
+            masked_values=res.masked,
+            hits=res.hits,
+            images=res.media,
+            second_lock_hits=n2,
         )
         if res.media and route != "ocr":
             return refuse(
@@ -328,6 +346,108 @@ class Gateway:
             )
         return done(status, "forwarded", clear)
 
+    def second_lock(self, res: MaskResult) -> int:
+        """Re-check every outbound string with the independent leak checker; mask whatever it still finds."""
+        lc = self.lock2
+        if lc is None:
+            return 0
+        n = 0
+
+        def fix(s: str, path: str) -> str:
+            nonlocal n
+            hits = lc.raw_hits(s)
+            for kind, words_ in hits:
+                rx = re.compile(
+                    r"(?<![A-Za-z0-9])" + r"[^A-Za-z0-9]+".join(map(re.escape, words_.split())) + r"(?![A-Za-z0-9])",
+                    re.I,
+                )
+                spans = [m.span() for m in TYPED_TOKEN_RE.finditer(s)]
+                for m in reversed(list(rx.finditer(s))):
+                    if any(a < m.end() and m.start() < b for a, b in spans):
+                        continue
+                    t = self.masker.d.token_for(kind, words_)
+                    res.reverse.setdefault(t, m.group(0))
+                    res.hits.append(Hit(path, kind, t, "second_lock"))
+                    s = s[: m.start()] + t + s[m.end() :]
+                    n += 1
+            return s
+
+        def walk(v: Any, path: str, key: str) -> Any:
+            if isinstance(v, str):
+                if key == "arguments":
+                    try:
+                        parsed = json.loads(v)
+                    except (ValueError, TypeError):
+                        return fix(v, path)
+                    w = walk(parsed, path, "args")
+                    return v if w == parsed else json.dumps(w, ensure_ascii=False)
+                if v.startswith("data:") and ";base64," in v[:100]:
+                    return v
+                return fix(v, path)
+            if isinstance(v, list):
+                return [walk(x, f"{path}[{i}]", key) for i, x in enumerate(v)]
+            if isinstance(v, dict):
+                out: dict[str, Any] = {}
+                for k, x in v.items():
+                    if k in ("model", "role", "type", "tool_call_id", "id", "response_format", "name"):
+                        out[k] = x
+                        continue
+                    nk = fix(k, f"{path}.<key>") if key in ("criteria", "options", "probabilities") else k
+                    out[nk] = walk(x, f"{path}.{k}", k)
+                return out
+            return v
+
+        res.body = walk(res.body, "", "")
+        return n
+
+    def audit_summary(self, day: str) -> dict[str, Any]:
+        rows = self.capture.query(
+            "SELECT route, caller, outcome, count(*), round(coalesce(sum(cost_usd),0),6), "
+            "coalesce(sum(masked_values),0), "
+            "coalesce(sum(second_lock_hits),0), round(median(latency_ms),1), round(median(scan_ms),2) "
+            "FROM calls WHERE day = ? GROUP BY ALL ORDER BY ALL",
+            [day],
+        )
+        cols = [
+            "route",
+            "caller",
+            "outcome",
+            "calls",
+            "cost_usd",
+            "masked",
+            "second_lock",
+            "latency_ms_median",
+            "scan_ms_median",
+        ]
+        kinds = dict(
+            self.capture.query(
+                "SELECT f.kind, count(*) FROM fields f JOIN calls c USING (call_id) "
+                "WHERE c.day = ? GROUP BY 1 ORDER BY 2 DESC",
+                [day],
+            )
+        )
+        return {"day": day, "rows": [dict(zip(cols, r, strict=True)) for r in rows], "masked_by_kind": kinds}
+
+    def audit_leak_check(self, day: str) -> dict[str, Any]:
+        if self.lock2 is None:
+            return {"day": day, "error": "no dictionary"}
+        bodies = [
+            r[0]
+            for r in self.capture.query(
+                "SELECT p.body FROM payloads p JOIN calls c USING (call_id) WHERE p.direction='request' AND c.day = ?",
+                [day],
+            )
+        ]
+        rep = self.lock2.check(bodies)
+        return {
+            "day": day,
+            "bodies": rep.bodies,
+            "values_checked": rep.values_checked,
+            "leaks": dict(rep.leaks),
+            "total": rep.total,
+            "excluded": rep.excluded,
+        }
+
     def close(self) -> None:
         self._stop.set()
         self.capture.flush()
@@ -382,8 +502,20 @@ def make_handler(gw: Gateway) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             if self.client_address[0] not in ("127.0.0.1", "::1"):
                 return self._send(403, {}, b"")
-            if self.path.split("?")[0] == "/healthz":
+            path, _, qs = self.path.partition("?")
+            if path == "/healthz":
                 return self._send(200, {"content-type": "application/json"}, json.dumps(gw.health()).encode())
+            if path in ("/audit/summary", "/audit/leak-check"):
+                m = re.search(r"(?:^|&)day=(\d{4}-\d{2}-\d{2})(?:&|$)", qs)
+                day = m.group(1) if m else business_day()
+                fn = gw.audit_summary if path == "/audit/summary" else gw.audit_leak_check
+                try:
+                    body = json.dumps(fn(day)).encode()
+                except Exception as e:
+                    return self._send(
+                        500, {"content-type": "application/json"}, json.dumps({"error": type(e).__name__}).encode()
+                    )
+                return self._send(200, {"content-type": "application/json"}, body)
             self._send(404, {"content-type": "application/json"}, b'{"error":{"message":"not found"}}')
 
         def do_POST(self) -> None:
