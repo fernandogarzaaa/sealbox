@@ -55,6 +55,15 @@ PRICES: dict[str, tuple[float, float]] = {
     "text-embedding-3-large": (0.13, 0.0),
     "jev": (0.042, 0.0),
 }
+# USD per 1M cached input tokens (OpenAI prompt caching; usage.prompt_tokens_details.cached_tokens). Models not listed
+# here are priced at the full input rate for every token.
+CACHED_INPUT_PRICES: dict[str, float] = {
+    "gpt-4o-mini": 0.075,
+    "gpt-4o": 1.25,
+    "gpt-4.1-mini": 0.10,
+    "gpt-4.1": 0.50,
+    "gpt-4.1-nano": 0.025,
+}
 CALLER_RE = re.compile(r"[^a-z0-9._:\-]")
 
 
@@ -101,9 +110,19 @@ def cost_usd(model: str, usage: dict[str, Any] | None, route: str) -> float:
         m = str(model or "")
         key = next((k for k in sorted(PRICES, key=len, reverse=True) if m.startswith(k)), None)
         p_in, p_out = PRICES[key] if key else PRICES["gpt-4o"]
-    tin = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
-    tout = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
-    return round((float(tin) * p_in + float(tout) * p_out) / 1e6, 8)
+        p_cached = CACHED_INPUT_PRICES.get(key or "", p_in)
+    tin = float(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+    tout = float(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+    cached = 0.0
+    if route != "jev":
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        try:
+            cached = float(details.get("cached_tokens", 0) or 0) if isinstance(details, dict) else 0.0
+        except (TypeError, ValueError):
+            cached = 0.0
+        cached = min(max(cached, 0.0), tin)
+        return round(((tin - cached) * p_in + cached * p_cached + tout * p_out) / 1e6, 8)
+    return round((tin * p_in + tout * p_out) / 1e6, 8)
 
 
 def read_secret(path: str) -> str:
