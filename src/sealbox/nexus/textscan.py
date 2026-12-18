@@ -9,7 +9,9 @@ in forms that survive re-casing, re-spacing and punctuation tricks; ``TextTokeni
 3. Australian street lines (``12 Smith Street``, ``Unit 3/4 King Rd``, ``PO Box 77``) -> ``[ADDRESS_xxxx]``,
    leaving suburb, state and postcode in clear;
 4. phone numbers (AU landline/mobile/13/1300/1800, +intl) and checksum-valid ABNs;
-5. display names in ``From:/To:/Cc:`` headers, sign-off names and "my name is ..." phrases -> PERSON_NAME.
+5. display names in ``From:/To:/Cc:`` headers (every address in the list), sign-off names, the name lines of a
+   signature block ("Jane Citizen | Sales", "Jane Citizen"), receiver labels ("Attn:/ATT:/Receiver:/Contact: ..."),
+   greetings ("Hi Jane,") and "my name is ..." phrases -> PERSON_NAME.
 
 Everything else (company names, item codes, PO numbers, quantities, prices, dates, notes) stays as written.
 """
@@ -66,6 +68,27 @@ SIGNOFF_RE = re.compile(
     r"sincerely|best|rgds|ta)\b[ \t]*[,.!\-]*[ \t]*(?P<rest>[^\n]*)\n?(?:[ \t]*\n)*(?P<next>[^\n]*)",
     re.I | re.M,
 )
+# Every display name in a To/Cc list ("To: Orders <o@x.au>; Jane Citizen <jane@x.au>"), not only the first.
+HEADER_LIST_RE = re.compile(r"^(?:From|To|Cc|Bcc|Reply-To|Sender)\s*:[^\n]*$", re.I | re.M)
+LIST_NAME_RE = re.compile(r"(?:^|[;,])\s*['\"]?(?P<n>[^;,'\"<>\n@:]{2,60}?)['\"]?\s*(?=<)")
+# Receiver / contact labels: "ATT: oriel Vantassel", "Attn. Jane Citizen", "Receiver: ...". Names may be written lower case.
+# In a PDF laid out in columns the label can sit mid-line after a column gap ("Tel: 07 ...      Attn: JANE CITIZEN   Code: X").
+LABEL_NAME_RE = re.compile(
+    r"(?:^[ \t>*]*|[ \t]{2,})(?:attn|att|attention|receiver|recipient|contact(?:[ \t]+(?:name|person))?|site[ \t]+contact|"
+    r"deliver[ \t]+attn|name)[ \t]*[.:\-\u2013][ \t]*(?P<n>[^\n<>@:\d|]{2,60}?)(?=[ \t]{2,}|[ \t]*$)",
+    re.I | re.M,
+)
+GREETING_RE = re.compile(
+    r"^[ \t]*(?i:hi|hello|dear|hey|morning|afternoon)[ \t]+(?P<n>[A-Z][a-z'\u2019\-]+(?:[ \t]+[A-Z][a-z'\u2019\-]+){0,2})"
+    r"[ \t]*[,!.]?[ \t]*$",
+    re.M,
+)
+# A signature name with a title: "Jane Citizen | Sales Assistant", "Jane Citizen - Supply Chain Coordinator".
+TITLE_LINE_RE = re.compile(
+    r"^[ \t]*(?P<n>[A-Z][A-Za-z'\u2019\-]+(?:[ \t]+[A-Z][A-Za-z'\u2019\-]+){1,2})[ \t]*[|\u2013\u2014][ \t]*[A-Za-z][^\n]{1,60}$",
+    re.M,
+)
+SIG_LINES = 8  # non-empty lines after a sign-off that may hold the writer's name (logo/url lines come first sometimes)
 INTRO_RE = re.compile(
     r"\b(?:(?i:my\s+name\s+is)\s+(?P<n>[A-Z][a-z'’\-]+(?:\s+[A-Z][a-z'’\-]+){0,2})|"
     r"(?i:this\s+is)\s+(?P<m>[A-Z][a-z'’\-]+(?:\s+[A-Z][a-z'’\-]+){0,2})\s+(?i:from|at|here))"
@@ -236,6 +259,15 @@ def looks_like_name(s: str) -> bool:
     return all(_NAME_WORD.match(w.strip(",")) for w in words) and any(len(w) > 2 for w in words)
 
 
+def loose_name(s: str) -> bool:
+    """A labelled receiver name ("oriel Vantassel", "Bryony Kettleworth"): 1-4 words of letters, lower case allowed,
+    no business/role words."""
+    words = s.strip().strip(",.").split()
+    if not 1 <= len(words) <= 4 or any(w.lower().strip(".,") in _NOT_NAME for w in words):
+        return False
+    return all(re.fullmatch(r"[A-Za-z][A-Za-z'\u2019\-.]*", w.strip(",")) for w in words) and sum(len(w) for w in words) >= 3
+
+
 class TextTokenizer:
     def __init__(
         self,
@@ -337,9 +369,11 @@ class TextTokenizer:
         reps: list[tuple[int, int, str]] = []
         spans = _token_spans(text)
 
-        def take(s: int, e: int, name: str) -> None:
+        def take(s: int, e: int, name: str, person: bool = False) -> None:
+            # person=True: the context says it is a person (an Attn:/Receiver: label), so a name that is also a public
+            # business name elsewhere (a sole trader) is still tokenized here.
             name = name.strip().strip(",.")
-            if not name or _overlaps(s, e, spans) or norm("PERSON_NAME", name) in self.clear_names:
+            if not name or _overlaps(s, e, spans) or (not person and norm("PERSON_NAME", name) in self.clear_names):
                 return
             if any(r[0] < e and s < r[1] for r in reps):
                 return
@@ -348,6 +382,25 @@ class TextTokenizer:
         for m in HEADER_NAME_RE.finditer(text):
             if looks_like_name(m.group("n")):
                 take(m.start("n"), m.start("n") + len(m.group("n").rstrip()), m.group("n"))
+        for h in HEADER_LIST_RE.finditer(text):
+            line = h.group(0)
+            body = line.index(":") + 1
+            for m in LIST_NAME_RE.finditer(line, body):
+                n = m.group("n").strip()
+                if n and looks_like_name(n):
+                    s = h.start() + m.start("n") + m.group("n").index(n)
+                    take(s, s + len(n.rstrip(",.")), n)
+        for m in LABEL_NAME_RE.finditer(text):
+            n = m.group("n").strip()
+            if n and loose_name(n):
+                s = m.start("n") + m.group("n").index(n)
+                take(s, s + len(n.rstrip(",.")), n, person=True)
+        for m in GREETING_RE.finditer(text):
+            if looks_like_name(m.group("n")):
+                take(m.start("n"), m.end("n"), m.group("n"))
+        for m in TITLE_LINE_RE.finditer(text):
+            if looks_like_name(m.group("n")):
+                take(m.start("n"), m.end("n"), m.group("n"))
         for m in SIGNOFF_RE.finditer(text):
             rest, nxt = m.group("rest").strip(), m.group("next").strip()
             if rest and looks_like_name(rest):
@@ -356,6 +409,23 @@ class TextTokenizer:
             elif not rest and nxt and looks_like_name(nxt):
                 s = m.start("next") + m.group("next").index(nxt)
                 take(s, s + len(nxt.rstrip(",.")), nxt)
+            # The signature block below a sign-off: a line that is only a full name ("Lorcan Featherstone" under a logo).
+            pos, seen = m.end(), 0
+            while pos < len(text) and seen < SIG_LINES:
+                line_start = pos
+                end = text.find("\n", pos)
+                end = len(text) if end < 0 else end
+                line = text[line_start:end]
+                pos = end + 1
+                t = line.strip()
+                if not t:
+                    continue
+                seen += 1
+                if HEADER_LIST_RE.match(t) or t.startswith("-----") or SIGNOFF_RE.match(t):
+                    break
+                if len(t.split()) >= 2 and looks_like_name(t):
+                    s = line_start + line.index(t)
+                    take(s, s + len(t.rstrip(",.")), t)
         for m in INTRO_RE.finditer(text):
             g = "n" if m.group("n") else "m"
             if looks_like_name(m.group(g)):
