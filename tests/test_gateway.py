@@ -736,3 +736,16 @@ def test_audit_endpoints_counts_only(gw: dict[str, Any]) -> None:
     assert raws_in(raw, *SECRETS) == []
     lk = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{gw['port']}/audit/leak-check", timeout=5).read())
     assert lk["total"] == 0 and lk["bodies"] == 1
+
+
+def test_bulk_insert_round_trips_awkward_values(tmp_path: Path) -> None:
+    from sealbox.gateway.dictionary import _bulk
+
+    rows = [("a,b", 'say "hi"', "line\\nbreak", "é ü ✓"), ("", "x", "'single'", "tab\there"), ("\\", '""', ",,", "end")]
+    con = duckdb.connect(str(tmp_path / "b.duckdb"))
+    con.execute("CREATE TABLE t(a VARCHAR, b VARCHAR, c VARCHAR, d VARCHAR)")
+    _bulk(con, "t", rows)
+    got = con.execute("SELECT a, b, c, d FROM t").fetchall()
+    con.close()
+    assert [tuple("" if v is None else v for v in r) for r in got] == rows
+    assert not list(tmp_path.glob(".t-*.csv"))

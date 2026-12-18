@@ -24,8 +24,10 @@ import csv
 import gzip
 import hashlib
 import io
+import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -356,9 +358,9 @@ def build_dictionary(
     con = duckdb.connect(str(tmp))
     try:
         con.execute("CREATE TABLE ident(kind VARCHAR, raw VARCHAR, sq VARCHAR, src VARCHAR)")
-        con.executemany("INSERT INTO ident VALUES (?,?,?,?)", [(k, e.raw, sq, e.src) for (k, sq), e in seen.items()])
+        _bulk(con, "ident", [(k, e.raw, sq, e.src) for (k, sq), e in seen.items()])
         con.execute("CREATE TABLE readable(sq VARCHAR, what VARCHAR)")
-        con.executemany("INSERT INTO readable VALUES (?,?)", list(readable.items()))
+        _bulk(con, "readable", list(readable.items()))
         counts = dict(con.execute("SELECT kind, count(*) FROM ident GROUP BY kind ORDER BY kind").fetchall())
         meta = {
             "version": version,
@@ -380,6 +382,28 @@ def build_dictionary(
         out.replace(prev)
     tmp.replace(out)
     return {**meta, "by_kind": counts}
+
+
+def _bulk(con: Any, table: str, rows: list[tuple[str, ...]]) -> None:
+    """Fast insert: parameter binding is ~0.3 ms a row in DuckDB (minutes for the whole dictionary on the VM), so the
+    rows go through a private temporary CSV next to the database (all columns text), which is then deleted."""
+    if not rows:
+        return
+    db = con.execute("SELECT path FROM duckdb_databases() WHERE database_name = current_database()").fetchone()
+    folder = Path(db[0]).parent if db and db[0] else Path(tempfile.gettempdir())
+    fd, name = tempfile.mkstemp(prefix=f".{table}-", suffix=".csv", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            csv.writer(fh, lineterminator="\n").writerows(rows)
+        width = len(rows[0])
+        cols = "{" + ",".join(f"'c{i}': 'VARCHAR'" for i in range(width)) + "}"
+        con.execute(
+            f"INSERT INTO {table} SELECT * FROM read_csv(?, header=false, columns={cols}, quote='\"', escape='\"', "
+            "delim=',', new_line='\\n', strict_mode=true, all_varchar=true)",
+            [name],
+        )
+    finally:
+        os.unlink(name)
 
 
 def _deletes(s: str) -> set[str]:
