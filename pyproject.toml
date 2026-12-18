@@ -34,6 +34,7 @@ dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10", "types-PyYAML", 
 
 [project.scripts]
 sealbox = "sealbox.cli:main"
+sealbox-gateway = "sealbox.gateway.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/fernandogarzaaa/sealbox"
