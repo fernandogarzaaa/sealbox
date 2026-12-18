@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- NeXus model gateway (docs/gateway.md, `python -m sealbox.gateway`): loopback OpenAI- and Jev-compatible egress
+  that masks every identifying value (DuckDB dictionary of the Ostendo TEST clone: exact, normalised, company core
+  and short names, whole-word short values, one-edit fuzzy; plus patterns, context names and bank details) in every
+  string incl. tool-call arguments and Jev option keys, turns tokens in answers back, records every call in DuckDB
+  with tokenized payloads only, holds the keys, daily caps, OCR-only pictures. Independent leak checker and a
+  real-data leak harness (eval/gateway_leak_harness.py). DuckDB pinned 1.5.6 (requirements-gateway.txt).
+- textscan: hyphenated surnames with a capital after the hyphen ("Strickland-Oyelaran") count as name words.
 - NeXus fit (docs/nexus.md): `sealbox ingest-preset ostendo <dir>` ingests the Ostendo data pack (19 tables +
   Zoe's CSVs) with typed columns and per-field modes (`tokenize | clear | deny`) in `<vault>/nexus.yaml`.
 - Typed, stable, model-friendly tokens (`[PERSON_NAME_1a2b3c4d]`, `[EMAIL_5e6f7a8b@acme.com.au]`,

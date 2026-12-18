@@ -93,7 +93,7 @@ INTRO_RE = re.compile(
     r"\b(?:(?i:my\s+name\s+is)\s+(?P<n>[A-Z][a-z'’\-]+(?:\s+[A-Z][a-z'’\-]+){0,2})|"
     r"(?i:this\s+is)\s+(?P<m>[A-Z][a-z'’\-]+(?:\s+[A-Z][a-z'’\-]+){0,2})\s+(?i:from|at|here))"
 )
-_NAME_WORD = re.compile(r"^(?:[A-Z][a-z'’\-]+|[A-Z]\.?|Mc[A-Z][a-z]+|O'[A-Z][a-z]+)$")
+_NAME_WORD = re.compile(r"^(?:[A-Z][a-z'’\-]+(?:-[A-Z][a-z'’]+)*|[A-Z]\.?|Mc[A-Z][a-z]+|O'[A-Z][a-z]+)$")
 _NOT_NAME = {
     "team", "sales", "accounts", "orders", "admin", "info", "office", "support", "purchasing", "warehouse",
     "dispatch", "the", "and", "for", "from", "pty", "ltd", "limited", "inc", "llc", "co", "group", "company",
