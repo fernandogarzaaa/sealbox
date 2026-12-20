@@ -394,3 +394,13 @@ def test_check_asks_for_another_round_then_holds(tmp_path: Path, vdict: Path) ->
         httpd.shutdown()
         g.close()
         up.httpd.shutdown()
+
+
+def test_windows_ocr_reads_of_tags_are_not_leaks(sealer: OcrSealer) -> None:
+    # what Windows OCR made of painted tags on the VM smoke picture
+    painted = page(
+        "PURCHASE ORDER 11 Maroochydore QLD 4558", "Ph (Til [Ell", "Attn: [PII", "Deliver to: [All", "Regards,"
+    )
+    assert sealer.leaks(painted) == {}
+    labels = {"[T1]": ("t", "PHONE", "07 5443 9182"), "[P1]": ("t", "PERSON_NAME", "Brindle Ashcombe")}
+    assert unseal_text("Ph (Ti) Attn: [Pi]", labels)[0] == "Ph 07 5443 9182 Attn: Brindle Ashcombe"

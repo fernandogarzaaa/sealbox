@@ -54,9 +54,9 @@ LETTER = {
     "ID": "I",
     "WITHHELD": "I",
 }
-TAG_RE = re.compile(r"[\[\(\{<]\s*([A-Z])\s*[-_ ]?\s*([0-9OIl|]{1,2})\s*[\]\)\}>]")
+TAG_RE = re.compile(r"[\[\(\{<]\s*([A-Z])\s*[-_ ]?\s*([0-9OIli|!]{1,2})\s*[\]\)\}>]")
 TAG_HALF_RE = re.compile(r"(?<![A-Za-z0-9])(?:\[([A-Z])([0-9OIl|]{1,2})(?![A-Za-z0-9])|([A-Z])([0-9OIl|]{1,2})\])")
-LOOKS_LIKE_TAG = re.compile(r"^[\[\(\{<|lI1]?[A-Z][0-9OIl|]{1,2}[\]\)\}>|lI1J]?$")
+LOOKS_LIKE_TAG = re.compile(r"^[\[\(\{<|lI1]?[A-Z][0-9OIli|!]{1,2}[\]\)\}>|lI1Ji]?$")
 _FOLD = [("rn", "m"), ("vv", "w"), ("0", "o"), ("1", "l"), ("i", "l"), ("|", "l"), ("!", "l"), ("5", "s"), ("$", "s")]
 _DIGITISH = str.maketrans(
     {
@@ -564,7 +564,7 @@ def unseal_text(text: str, labels: dict[str, tuple[str, str, str]]) -> tuple[str
     seen: set[str] = set()
 
     def norm_tag(letter: str, num: str) -> str:
-        return f"[{letter}{num.translate(str.maketrans({'O': '0', 'I': '1', 'l': '1', '|': '1'}))}]"
+        return f"[{letter}{num.translate(str.maketrans({'O': '0', 'I': '1', 'l': '1', '|': '1', 'i': '1', '!': '1'}))}]"
 
     def rep(m: re.Match[str]) -> str:
         g = [x for x in m.groups() if x is not None]

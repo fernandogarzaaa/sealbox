@@ -79,7 +79,7 @@ The OCR route used to send pictures unmasked. With sealbox vision the app seals 
 4. The app sends exactly that picture on `/ocr/v1/chat/completions` with `x-nexus-seal: <sealId>`. The gateway refuses a
    picture whose SHA-256 differs (409 `seal_mismatch`) or a seal that is unknown, unchecked, used or expired (409
    `seal_invalid`). A seal is used once and expires after `seal_ttl_s` (900 s).
-5. The tags in the answer (also `(C1)`, `[Cl]`, `[C 1]`, one bracket lost) are turned back into the values before the
+5. The tags in the answer (also `(C1)`, `[Cl]`, `[Ci]`, `[C!]`, `[C 1]`, one bracket lost) are turned back into the values before the
    answer is returned; the stored response keeps the tags. `nexus_seal: {tags, restored}` says how many came back.
 
 Config: `ocr_require_seal` (default `false`: unsealed pictures still pass as before; `true`: 428 `seal_required`),
