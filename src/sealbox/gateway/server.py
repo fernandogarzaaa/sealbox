@@ -5,6 +5,8 @@
     POST /v1/embeddings              -> {openai}/v1/embeddings
     POST /ocr/v1/chat/completions    -> {openai}/v1/chat/completions   images allowed (cloud OCR), own daily caps
     POST /jev/v1/systemone           -> {jev}/v1/systemone
+    POST /ocr/v1/seal                -> sealbox vision: word boxes in, paint plan (boxes + placeholder tags) out
+    POST /ocr/v1/seal/check          -> the painted picture's re-read: verified (by SHA-256) only with 0 values left
     GET  /healthz                    -> counts only, never values or keys
     GET  /audit/summary?day=         -> calls, cost, masked values by route/caller/outcome (counts only)
     GET  /audit/leak-check?day=      -> the independent leak checker over that day's stored outbound payloads
@@ -36,6 +38,7 @@ from .capture import Capture
 from .dictionary import Dictionary
 from .leakcheck import LeakChecker
 from .scanner import Hit, Masker, MaskResult, ScanError
+from .vision import OcrSealer, SealRegistry, image_sha, parse_words, unseal_text
 
 ROUTES: dict[str, tuple[str, str, str]] = {
     "/v1/chat/completions": ("openai", "/v1/chat/completions", "text"),
@@ -87,6 +90,12 @@ class GatewayConfig:
     ocr_max_body_bytes: int = 25_000_000
     reload_every_s: float = 60.0
     fuzzy: bool = True
+    # sealbox vision (cloud OCR): with ocr_require_seal, a picture goes out on the OCR route only when it was sealed
+    # and its painted re-read was checked (x-nexus-seal); without it, unsealed pictures still pass as before.
+    ocr_require_seal: bool = False
+    seal_ttl_s: float = 900.0
+    seal_min_words: int = 12
+    seal_rounds: int = 2  # extra paint rounds a check may ask for before the picture is held
     allow_hosts: list[str] = field(default_factory=lambda: ["api.openai.com", "api.typesafe.ai"])
 
     @classmethod
@@ -162,6 +171,8 @@ class Gateway:
         self.lock2: LeakChecker | None = None
         self.masker = Masker(self._load_dict())
         self.capture = Capture(cfg.capture_db)
+        self.seals = SealRegistry(cfg.seal_ttl_s)
+        self._sealer: OcrSealer | None = None
         self._stop = threading.Event()
         self._log_lock = threading.Lock()
         if cfg.dict_db and cfg.reload_every_s > 0:
@@ -212,7 +223,84 @@ class Gateway:
         }
 
     # ------------------------------------------------------------------ one call
-    def handle(self, path: str, raw: bytes, caller: str) -> tuple[int, dict[str, str], bytes]:
+    def sealer(self) -> OcrSealer:
+        m = self.masker
+        if self._sealer is None or self._sealer.masker is not m:  # rebuilt after a dictionary reload
+            self._sealer = OcrSealer(m.d, m)
+        return self._sealer
+
+    def seal(self, path: str, raw: bytes, caller: str) -> tuple[int, dict[str, str], bytes]:
+        """/ocr/v1/seal and /ocr/v1/seal/check. Counts only in the log; the plan holds boxes and tags, never text."""
+        js = {"content-type": "application/json"}
+
+        def out(status: int, obj: Any) -> tuple[int, dict[str, str], bytes]:
+            return status, js, json.dumps(obj).encode()
+
+        if len(raw) > self.cfg.max_body_bytes:
+            return out(413, {"error": {"message": "Request too large.", "code": "too_large"}})
+        try:
+            body = json.loads(raw.decode("utf-8"))
+            ws = parse_words(body.get("words"))
+        except (ValueError, UnicodeDecodeError, AttributeError, TypeError) as e:
+            return out(400, {"error": {"message": f"bad seal request ({type(e).__name__})", "code": "bad_request"}})
+        n_words = sum(1 for w in ws if w.t.strip())
+        try:
+            if path == "/ocr/v1/seal":
+                if n_words < self.cfg.seal_min_words:
+                    self.log(f"seal refused {caller} words={n_words}")
+                    return out(
+                        422,
+                        {
+                            "error": {
+                                "message": "Too little was read on this machine to seal the picture, "
+                                "so it is not sent.",
+                                "code": "too_few_words",
+                            }
+                        },
+                    )
+                plan, labels, kinds = self.sealer().plan(ws)
+                s = self.seals.open(labels, plan)
+                self.log(
+                    f"seal {s.seal_id[:8]} {caller} words={n_words} boxes={len(plan)} tags={len(labels)} kinds={kinds}"
+                )
+                return out(
+                    200, {"sealId": s.seal_id, "plan": plan, "tags": len(labels), "kinds": kinds, "words": n_words}
+                )
+            sid = str(body.get("sealId", ""))
+            sha = str(body.get("imageSha256", "")).lower()
+            s = self.seals.get(sid)
+            if s is None:
+                return out(404, {"ok": False, "error": {"message": "Unknown or expired seal.", "code": "seal_unknown"}})
+            leaks = self.sealer().leaks(ws)
+            if leaks and n_words >= min(self.cfg.seal_min_words, 3) and s.rounds < self.cfg.seal_rounds:
+                # another round: boxes for what the re-read still shows (same tags for the same values)
+                extra, labels, _k = self.sealer().plan(ws, existing=s.labels, skip_tags=True)
+                if extra:
+                    s.labels.update(labels)
+                    s.rounds += 1
+                    self.log(f"seal {sid[:8]} check round {s.rounds}: {len(extra)} more box(es) leaks={leaks}")
+                    return out(200, {"ok": False, "retry": True, "plan": extra, "leaks": leaks, "words": n_words})
+            if leaks or n_words < min(self.cfg.seal_min_words, 3):
+                self.seals.take(sid)  # spent: nothing goes out for this picture
+                self.log(f"seal {sid[:8]} check FAILED leaks={leaks} words={n_words}")
+                return out(200, {"ok": False, "leaks": leaks, "words": n_words})
+            if not self.seals.verify(sid, sha):
+                return out(
+                    400,
+                    {
+                        "ok": False,
+                        "error": {"message": "imageSha256 must be the painted picture's SHA-256.", "code": "bad_sha"},
+                    },
+                )
+            self.log(f"seal {sid[:8]} check ok words={n_words}")
+            return out(200, {"ok": True, "leaks": {}, "words": n_words})
+        except Exception as e:  # fail closed, never echo values
+            return out(
+                503,
+                {"error": {"message": f"sealing failed ({type(e).__name__}); nothing is sent", "code": "seal_error"}},
+            )
+
+    def handle(self, path: str, raw: bytes, caller: str, seal: str = "") -> tuple[int, dict[str, str], bytes]:
         t0 = time.time()
         route_def = ROUTES.get(path)
         caller = CALLER_RE.sub("", (caller or "unknown").lower())[:64] or "unknown"
@@ -301,12 +389,34 @@ class Gateway:
             return refuse(
                 400, "media_refused", "Pictures and files can't be masked, so they go only through the OCR route."
             )
+        sealed = None
         if route == "ocr" and res.media:
             if self.capture.images(day, "ocr") + res.media > self.cfg.ocr_daily_images:
                 return refuse(429, "ocr_image_cap", "Today's picture limit is reached.")
-            self.log(
-                f"{rec['call_id'][:12]} OCR route: {res.media} picture(s) sent unmasked by design (cloud OCR fallback)"
-            )
+            if seal:
+                sealed = self.seals.take(seal)
+                if sealed is None:
+                    return refuse(
+                        409,
+                        "seal_invalid",
+                        "The picture's seal is unknown, unchecked, used or expired; nothing was sent.",
+                    )
+                shas = _image_shas(body)
+                if not shas or any(x != sealed.image_sha for x in shas):
+                    return refuse(
+                        409,
+                        "seal_mismatch",
+                        "The picture is not the one that was sealed and checked; nothing was sent.",
+                    )
+                rec["sealed_tags"] = len(sealed.labels)
+                self.log(f"{rec['call_id'][:12]} OCR route: {res.media} sealed picture(s), {len(sealed.labels)} tag(s)")
+            elif self.cfg.ocr_require_seal:
+                return refuse(428, "seal_required", "Pictures go out only sealed (sealbox vision); nothing was sent.")
+            else:
+                self.log(
+                    f"{rec['call_id'][:12]} OCR route: {res.media} picture(s) sent unmasked by design "
+                    "(cloud OCR fallback)"
+                )
         out_body = res.body
         want_stream = isinstance(out_body, dict) and bool(out_body.get("stream")) and route in ("text", "ocr")
         if want_stream:
@@ -357,6 +467,15 @@ class Gateway:
         )
         clear, n = Masker.unmask_json(answer, res.reverse)
         rec["unmasked_values"] = n
+        if sealed is not None and isinstance(clear, dict):
+            back = 0
+            for c in clear.get("choices") or []:
+                m = c.get("message") if isinstance(c, dict) else None
+                if isinstance(m, dict) and isinstance(m.get("content"), str):
+                    m["content"], k, _missing = unseal_text(m["content"], sealed.labels)
+                    back += k
+            rec["unsealed_tags"] = back
+            clear["nexus_seal"] = {"tags": len(sealed.labels), "restored": back}
         if status >= 400:
             return done(status, "upstream_error", clear)
         if want_stream:
@@ -481,6 +600,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
 
 
+def _image_shas(body: Any) -> list[str]:
+    """SHA-256 of every inline picture in a chat body (data: URLs)."""
+    out: list[str] = []
+
+    def walk(v: Any) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k == "url" and isinstance(x, str) and x.startswith("data:"):
+                    out.append(image_sha(x))
+                else:
+                    walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(body)
+    return out
+
+
 def _sse(answer: dict[str, Any]) -> bytes:
     """One chat.completion.chunk carrying the whole answer, then [DONE]."""
     choices: list[dict[str, Any]] = []
@@ -545,7 +683,13 @@ def make_handler(gw: Gateway) -> type[BaseHTTPRequestHandler]:
                 return self._send(413, {"content-type": "application/json"}, b'{"error":{"message":"too large"}}')
             raw = self.rfile.read(n) if n else b""
             try:
-                status, headers, body = gw.handle(self.path.split("?")[0], raw, self.headers.get("x-nexus-caller", ""))
+                path = self.path.split("?")[0]
+                if path in ("/ocr/v1/seal", "/ocr/v1/seal/check"):
+                    status, headers, body = gw.seal(path, raw, self.headers.get("x-nexus-caller", ""))
+                else:
+                    status, headers, body = gw.handle(
+                        path, raw, self.headers.get("x-nexus-caller", ""), self.headers.get("x-nexus-seal", "")
+                    )
             except Exception as e:  # never crash the server; never echo payloads
                 status, headers = 500, {"content-type": "application/json"}
                 body = json.dumps({"error": {"message": f"gateway error ({type(e).__name__})"}}).encode()

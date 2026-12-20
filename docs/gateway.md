@@ -62,3 +62,27 @@ DuckDB is pinned to **1.5.6** (the version in the VM's sealbox venv), see `requi
 `eval/gateway_leak_harness.py` replays real inputs through a live gateway into a recording fake upstream and checks
 every outbound body with an independent checker (`leakcheck.py`, word n-grams, not the scanner's matcher). It writes
 counts only.
+
+## Sealbox vision (cloud OCR pictures)
+
+The OCR route used to send pictures unmasked. With sealbox vision the app seals a picture first:
+
+1. The app reads the picture on its own machine (Windows OCR on the VM) and posts the words with their boxes to
+   `POST /ocr/v1/seal` (`{"words": [{"t", "x", "y", "w", "h", "l", "c"}]}`, boxes as fractions of the picture).
+2. The gateway finds every identifying value in those words with the same dictionary and scan as text calls, plus
+   OCR-tolerant matching (0/o, 1/l/i, 5/s, rn/m folded; up to two edits on long names; digit runs that make a phone, a
+   known phone/ABN or a valid ABN; words with an @). It answers `{"sealId", "plan": [{"x","y","w","h","label"}], "tags",
+   "kinds"}`: boxes and short placeholder tags (`[C1]` customer, `[S1]` supplier, `[P1]` person, `[L1]` site,
+   `[A1]` address, `[E1]` email, `[T1]` phone, `[B1]` ABN, `[K1]` bank, `[I1]` id). Never text.
+3. The app paints each box white with its tag, reads the painted picture again and posts those words with the painted
+   picture's SHA-256 to `POST /ocr/v1/seal/check`. Only when the re-read holds no identifying value is the seal verified.
+4. The app sends exactly that picture on `/ocr/v1/chat/completions` with `x-nexus-seal: <sealId>`. The gateway refuses a
+   picture whose SHA-256 differs (409 `seal_mismatch`) or a seal that is unknown, unchecked, used or expired (409
+   `seal_invalid`). A seal is used once and expires after `seal_ttl_s` (900 s).
+5. The tags in the answer (also `(C1)`, `[Cl]`, `[C 1]`, one bracket lost) are turned back into the values before the
+   answer is returned; the stored response keeps the tags. `nexus_seal: {tags, restored}` says how many came back.
+
+Config: `ocr_require_seal` (default `false`: unsealed pictures still pass as before; `true`: 428 `seal_required`),
+`seal_ttl_s`, `seal_min_words` (12; fewer words read = 422 `too_few_words`). The seal registry is in memory only.
+No new dependency on the server (painting is the app's; `vision.paint_pil` is a reference painter for dev and tests and
+needs Pillow). The folded matching index is built on first use (about +70 MB on the full TEST dictionary).
